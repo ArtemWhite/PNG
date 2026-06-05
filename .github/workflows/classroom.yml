@@ -1,0 +1,232 @@
+name: CI/CD
+run-name: PNG task testing (by @${{ github.actor }})
+
+on:
+  workflow_dispatch:
+  create:
+
+permissions:
+  checks: write
+  actions: read
+  contents: read
+
+env:
+  TASK: png
+  OFFICIAL_TASK_NAME: 'PNG'
+  NAME_EXECUTABLE: __student__.exe
+
+  PRIVATE_TOOLS_DIR: scripts
+  STUDENT_SRC_DIR: src
+  JSON_RESULTS_DIR: json
+
+  ANALYZER_RETURN_CODE: 255
+  SCRIPT_PREFIX: runner
+  LANGUAGE_STANDARD: c17
+
+  LINK_LIBRARIES: 'libpng16'
+
+jobs:
+  stage1_check_formatting:
+    name: Code formatting check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download student repository
+        uses: actions/checkout@v4
+
+      - name: Check formatting
+        uses: jidicula/clang-format-action@v4.11.0
+        with:
+          clang-format-version: '18'
+          check-path: '.'
+
+  stage2_buildtest:
+    needs: stage1_check_formatting
+
+    name: "Testing ${{ matrix.toolchain.target_system }}/${{ matrix.toolchain.use_compiler }} (${{ matrix.buildtype.name }} configuration)"
+
+    strategy:
+      fail-fast: false
+
+      matrix:
+        toolchain:
+          - { target_system: Linux,   os: ubuntu,  os_version: 22.04, shell_ext: sh,  use_compiler: Clang,      compiler: clang-18      }
+          - { target_system: Linux,   os: ubuntu,  os_version: 22.04, shell_ext: sh,  use_compiler: GCC,        compiler: gcc-11        }
+          - { target_system: Windows, os: windows, os_version: 2019,  shell_ext: bat, use_compiler: Clang,      compiler: clang-18      }
+
+        buildtype:
+          - { name: Release,                    timeout_factor: 1   }
+          - { name: Debug,                      timeout_factor: 1.5 }
+          - { name: AddressSanitized,           timeout_factor: 5   }
+          - { name: LeakSanitized,              timeout_factor: 3   }
+          - { name: UndefinedBehaviorSanitized, timeout_factor: 2.5 }
+          - { name: ThreadSanitized,            timeout_factor: 15  }
+
+        exclude:
+          # Windows (MSVC/Clang): only Release, Debug, AddressSanitized.
+          - toolchain: { target_system: Windows }
+            buildtype: { name: LeakSanitized }
+          - toolchain: { target_system: Windows }
+            buildtype: { name: UndefinedBehaviorSanitized }
+          - toolchain: { target_system: Windows }
+            buildtype: { name: ThreadSanitized }
+          - toolchain: { target_system: Windows }
+            buildtype: { name: MemorySanitized }
+
+    runs-on: ${{ matrix.toolchain.os }}-${{ matrix.toolchain.os_version }}
+    outputs:
+      # Sharing results on Linux/Clang.
+      results_Linux_Clang_Release: ${{ steps.run-tests.outputs.results_Linux_Clang_Release }}
+      results_Linux_Clang_Debug: ${{ steps.run-tests.outputs.results_Linux_Clang_Debug }}
+      results_Linux_Clang_AddressSanitized: ${{ steps.run-tests.outputs.results_Linux_Clang_AddressSanitized }}
+      results_Linux_Clang_LeakSanitized: ${{ steps.run-tests.outputs.results_Linux_Clang_LeakSanitized }}
+      results_Linux_Clang_UndefinedBehaviorSanitized: ${{ steps.run-tests.outputs.results_Linux_Clang_UndefinedBehaviorSanitized }}
+      results_Linux_Clang_ThreadSanitized: ${{ steps.run-tests.outputs.results_Linux_Clang_ThreadSanitized }}
+
+      # Sharing results on Linux/GCC.
+      results_Linux_GCC_Release: ${{ steps.run-tests.outputs.results_Linux_GCC_Release }}
+      results_Linux_GCC_Debug: ${{ steps.run-tests.outputs.results_Linux_GCC_Debug }}
+      results_Linux_GCC_AddressSanitized: ${{ steps.run-tests.outputs.results_Linux_GCC_AddressSanitized }}
+      results_Linux_GCC_LeakSanitized: ${{ steps.run-tests.outputs.results_Linux_GCC_LeakSanitized }}
+      results_Linux_GCC_UndefinedBehaviorSanitized: ${{ steps.run-tests.outputs.results_Linux_GCC_UndefinedBehaviorSanitized }}
+      results_Linux_GCC_ThreadSanitized: ${{ steps.run-tests.outputs.results_Linux_GCC_ThreadSanitized }}
+
+      # Sharing results on Windows/Clang.
+      results_Windows_Clang_Release: ${{ steps.run-tests.outputs.results_Windows_Clang_Release }}
+      results_Windows_Clang_Debug: ${{ steps.run-tests.outputs.results_Windows_Clang_Debug }}
+      results_Windows_Clang_AddressSanitized: ${{ steps.run-tests.outputs.results_Windows_Clang_AddressSanitized }}
+
+    steps:
+      - name: Download tests
+        uses: actions/checkout@v4
+        with:
+          repository: se-c-cpp-prog/public-tests
+
+      - name: Download student repository
+        uses: actions/checkout@v4
+        with:
+          path: ${{ env.STUDENT_SRC_DIR }}
+
+      - name: Download private tools
+        uses: actions/checkout@v4
+        with:
+          repository: se-c-cpp-prog/private-tools
+          path: ${{ env.PRIVATE_TOOLS_DIR }}
+          token: ${{ secrets.VAR_TOKEN }}
+
+      - name: Install build tools
+        uses: aminya/setup-cpp@v1
+        with:
+          compiler: ${{ matrix.toolchain.compiler }}
+          vcvarsall: ${{ contains(matrix.toolchain.os, 'windows') }}
+
+      - name: Install Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install requirements
+        run: pip install -r requirements.txt
+
+      - name: Download pre-built libpng
+        uses: robinraju/release-downloader@v1
+        with:
+          repository: se-c-cpp-prog/dev-tools
+          preRelease: true
+          tag: '0.7'
+          fileName: '${{ matrix.toolchain.os }}-libpng.zip'
+
+      - name: Extract libpng
+        run: unzip -q -d ${{ env.STUDENT_SRC_DIR }} ${{ matrix.toolchain.os }}-libpng.zip || true # bad way...
+
+      - name: Generate build scripts
+        shell: bash
+        run: |
+          cp ${{ env.PRIVATE_TOOLS_DIR }}/mm.py ${{ env.STUDENT_SRC_DIR }}
+          pushd ${{ env.STUDENT_SRC_DIR }}
+          python mm.py -D MM_TARGET_SYSTEM ${{ matrix.toolchain.target_system }} \
+                       -D MM_USE_COMPILER ${{ matrix.toolchain.use_compiler }}   \
+                       -D MM_BUILD_TYPE ${{ matrix.buildtype.name }}             \
+                       -D MM_OUTPUT_NAME ${{ env.NAME_EXECUTABLE }}              \
+                       -D MM_SHARED_LIBS ON                                      \
+                       -D MM_SCRIPT_PREFIX ${{ env.SCRIPT_PREFIX }}              \
+                       -D MM_LANGUAGE_STANDARD ${{ env.LANGUAGE_STANDARD }}      \
+                       -D ANALYZER_RETURN_CODE ${{ env.ANALYZER_RETURN_CODE }}   \
+                       --add-library-path libpng/lib/                            \
+                       --add-include-path libpng/include/                        \
+                       --add-binary-path libpng/bin/                             \
+                       --link-libraries ${{ env.LINK_LIBRARIES }}
+          popd
+
+      - name: Build (Linux)
+        if: ${{ contains(matrix.toolchain.os, 'ubuntu') }}
+        shell: bash
+        run: |
+          pushd ${{ env.STUDENT_SRC_DIR }}
+          bash ${{ env.SCRIPT_PREFIX }}_build.${{ matrix.toolchain.shell_ext }}
+          chmod +x ${{ env.SCRIPT_PREFIX }}_runner.${{ matrix.toolchain.shell_ext }}
+          popd
+
+      - name: Build (Windows)
+        if: ${{ contains(matrix.toolchain.os, 'windows') }}
+        shell: cmd
+        run: pushd ${{ env.STUDENT_SRC_DIR }} && call ${{ env.SCRIPT_PREFIX }}_build.${{ matrix.toolchain.shell_ext }} && popd
+
+      - name: Move tests to student's source directory
+        run: mv testdata/ ${{ env.STUDENT_SRC_DIR }}
+
+      - name: Run tests
+        id: run-tests
+        shell: bash
+        env:
+          TARGET_SYSTEM: ${{ matrix.toolchain.target_system }}
+          USE_COMPILER: ${{ matrix.toolchain.use_compiler }}
+          BUILD_TYPE: ${{ matrix.buildtype.name }}
+          SE_C_PROG_PNG_PALETTE2RGB: 1.0
+          SE_C_PROG_PNG_GRAY2RGB: 1.0
+          SE_C_PROG_PNG_RGB2PALETTE: 1.0
+          SE_C_PROG_PNG_RGB2GRAY: 1.0
+          SE_C_PROG_PNG_NEG: 1.0
+        run: |
+          cd ${{ env.STUDENT_SRC_DIR }}
+          python ../main.py --program ${{ env.SCRIPT_PREFIX }}_runner.${{ matrix.toolchain.shell_ext }} \
+                            --suite ${{ env.TASK }}                                                     \
+                            --json-output-name results.json                                             \
+                            --json-target-system ${TARGET_SYSTEM}                                       \
+                            --json-use-compiler ${USE_COMPILER}                                         \
+                            --json-build-type ${BUILD_TYPE}                                             \
+                            --json-final-results true || true
+          if [ -f results.json ]
+          then
+            EXITCODE=$(jq '.passed' results.json)
+            RESULT=$(jq '.final_sum' results.json)
+            echo "results_${TARGET_SYSTEM}_${USE_COMPILER}_${BUILD_TYPE}=${RESULT}" >> "${GITHUB_OUTPUT}"
+            echo "Passed: ${EXITCODE}. Final result: ${RESULT}."
+            exit $([[ ${EXITCODE} = "true" ]])
+          else
+            exit 1
+          fi
+
+  stage3_generate_summary:
+    needs: stage2_buildtest
+    if: ${{ always() }}
+
+    name: Results
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download private tools
+        uses: actions/checkout@v4
+        with:
+          repository: se-c-cpp-prog/private-tools
+          token: ${{ secrets.VAR_TOKEN }}
+
+      - name: Generate SUMMARY
+        shell: bash
+        run: |
+          echo '${{ toJSON(needs.stage2_buildtest.outputs) }}' > results.json
+          python3 summary_simplified.py --name "${{ env.OFFICIAL_TASK_NAME }}" \
+                                        --task "${{ env.TASK }}"               \
+                                        --results results.json                 \
+                                        --exclude "Windows/MSVC" >> ${GITHUB_STEP_SUMMARY}
